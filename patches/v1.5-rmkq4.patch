@@ -1,0 +1,1955 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index d04911cd4..73b3ac7c2 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1750,7 +1750,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+-    cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
++    cparams.n_rs_seq          = std::max(params.speculative.need_n_rs_seq(), (uint32_t) common_speculative_hybrid_max_draft());
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 6d66bb143..91afd0ca9 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -12,13 +12,21 @@
+ #include "sampling.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
+ #include <cassert>
++#include <cerrno>
+ #include <cmath>
++#include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
++#include <limits>
+ #include <map>
+ #include <random>
++#include <sstream>
++#include <unordered_map>
+ #include <cinttypes>
+ 
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -173,6 +181,476 @@ bool common_speculative_are_compatible(
+ 
+ using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
+ 
++// Qwen4 Hybrid SuffixDecoding + EVICT dynamic verification length (env-controlled, disabled by default)
++struct hybrid_suffix_config {
++    bool     enabled     = false;
++    int32_t  min_match   = 3;
++    int32_t  max_draft   = 7;
++    double   mtp_cost    = 1.22;
++    double   gain_margin = 1.02;
++    bool     probe       = false; // diagnostic: cycle suffix draft lengths 1..max_draft for C(k) measurement
++    bool     gap_opt     = false; // account for can_reuse switch cost in EVICT
++    double   switch_cost = 0.20;  // normalized T0 units (~11 ms / 54.5 ms)
++    int32_t  fixed_k     = 0;     // >0: force suffix draft length k when available (lossless tuning)
++    double   cost[8]     = { 0.0, 1.06, 1.14, 1.24, 1.35, 1.47, 1.60, 1.74 };
++};
++
++static const hybrid_suffix_config & hybrid_suffix_get_config() {
++    static const hybrid_suffix_config cfg = [] {
++        hybrid_suffix_config c;
++        auto read_int = [](const char * name, int32_t def) -> int32_t {
++            const char * v = std::getenv(name);
++            if (!v || !*v) return def;
++            char * end = nullptr;
++            errno = 0;
++            const long x = std::strtol(v, &end, 10);
++            if (end == v || errno == ERANGE) return def;
++            return (int32_t) x;
++        };
++        auto read_float = [](const char * name, double def) -> double {
++            const char * v = std::getenv(name);
++            if (!v || !*v) return def;
++            char * end = nullptr;
++            errno = 0;
++            const double x = std::strtod(v, &end);
++            if (end == v || errno == ERANGE || !std::isfinite(x)) return def;
++            return x;
++        };
++
++        c.enabled = read_int("QWEN4_HYBRID_SUFFIX", 0) > 0;
++        if (!c.enabled) {
++            return c;
++        }
++        c.probe = read_int("QWEN4_HYBRID_PROBE", 0) > 0;
++        c.gap_opt = read_int("QWEN4_SUFFIX_GAP_OPT", 0) > 0;
++        const double switch_cost = read_float("QWEN4_EVICT_SWITCH_COST", 0.20);
++        if (switch_cost >= 0.0 && std::isfinite(switch_cost)) c.switch_cost = switch_cost;
++        c.fixed_k = read_int("QWEN4_SUFFIX_FIXED_K", 0);
++        if (c.fixed_k < 0 || c.fixed_k > 7) c.fixed_k = 0;
++
++        c.min_match = read_int("QWEN4_SUFFIX_MIN_MATCH", 3);
++        c.min_match = std::clamp<int32_t>(c.min_match, 1, 32);
++
++        int32_t max_draft = read_int("QWEN4_SUFFIX_MAX_DRAFT", 7);
++        max_draft = std::min<int32_t>(max_draft, 7); // hard safety cap for MoE MAX_TOKENS=8 (k_max <= 7)
++        const int32_t moe_max_tokens = read_int("QWEN4_MOE_MAX_TOKENS", 0);
++        if (moe_max_tokens > 0) {
++            max_draft = std::min<int32_t>(max_draft, moe_max_tokens - 1);
++        }
++        c.max_draft = std::max<int32_t>(max_draft, 0);
++
++        const double mtp_cost = read_float("QWEN4_EVICT_MTP_COST", 1.22);
++        if (mtp_cost > 0.0 && std::isfinite(mtp_cost)) c.mtp_cost = mtp_cost;
++        const double gain_margin = read_float("QWEN4_EVICT_GAIN_MARGIN", 1.02);
++        if (gain_margin > 0.0 && std::isfinite(gain_margin)) c.gain_margin = gain_margin;
++
++        const char * curve = std::getenv("QWEN4_EVICT_COST_CURVE");
++        if (curve && *curve) {
++            std::string s(curve);
++            size_t start = 0;
++            for (int k = 1; k <= 7; ++k) {
++                if (start > s.size()) break;
++                const size_t comma = s.find(',', start);
++                const std::string item = s.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
++                if (!item.empty()) {
++                    char * end = nullptr;
++                    errno = 0;
++                    const double v = std::strtod(item.c_str(), &end);
++                    if (end != item.c_str() && errno != ERANGE && std::isfinite(v) && v > 0.0) {
++                        c.cost[k] = v;
++                    }
++                }
++                if (comma == std::string::npos) break;
++                start = comma + 1;
++            }
++        }
++        for (int k = 1; k <= 7; ++k) {
++            if (!std::isfinite(c.cost[k]) || c.cost[k] <= 0.0) {
++                c.cost[k] = 1.0 + 0.12 * k;
++            }
++            c.cost[k] = std::max(c.cost[k], 1.0);
++            if (k > 1) {
++                c.cost[k] = std::max(c.cost[k], c.cost[k - 1]);
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++int32_t common_speculative_hybrid_max_draft() {
++    const auto & cfg = hybrid_suffix_get_config();
++    return cfg.enabled ? cfg.max_draft : 0;
++}
++
++static void hybrid_suffix_log_startup_once(const hybrid_suffix_config & cfg) {
++    if (!cfg.enabled) return;
++    static std::atomic<bool> logged{false};
++    if (logged.exchange(true)) return;
++    std::ostringstream curve;
++    curve << std::fixed << std::setprecision(3);
++    for (int k = 1; k <= 7; ++k) {
++        if (k > 1) curve << ",";
++        curve << cfg.cost[k];
++    }
++    LOG_WRN("hybrid_suffix: enabled min_match=%d max_draft=%d mtp_cost=%.3f gain_margin=%.3f cost_curve=[%s]\n",
++            cfg.min_match, cfg.max_draft, cfg.mtp_cost, cfg.gain_margin, curve.str().c_str());
++    if (cfg.gap_opt) {
++        LOG_WRN("hybrid_suffix: gap_opt enabled switch_cost=%.3f\n", cfg.switch_cost);
++    }
++}
++
++struct hybrid_suffix_state {
++    static constexpr int      k_match_window = 3;
++    static constexpr int      k_max_match    = 32;
++    static constexpr int      k_bucket_cap   = 16;
++    static constexpr double   k_ewma_alpha   = 0.05;
++
++    struct bucket {
++        std::array<uint32_t, k_bucket_cap> pos{};
++        int count = 0;
++        int next  = 0;
++
++        void add(uint32_t p) {
++            if (count < k_bucket_cap) {
++                pos[(next + count) % k_bucket_cap] = p;
++                count++;
++            } else {
++                pos[next] = p;
++                next = (next + 1) % k_bucket_cap;
++            }
++        }
++    };
++
++    struct seq_state {
++        std::vector<llama_token> history;
++        std::unordered_map<uint64_t, bucket> index;
++        bool suffix_pending = false;
++        int  suffix_bucket  = -1;
++        int  suffix_drafted = 0;
++    };
++
++    struct candidate {
++        uint32_t pos = 0;
++        int      d = 0;
++        int      avail = 0;
++        llama_token next_tok = 0;
++    };
++
++    hybrid_suffix_config cfg;
++    std::vector<seq_state> seqs;
++    std::vector<int> last_batch; // target verify batch size of the previous step per seq (0 = unknown)
++    int last_mtp_batch = 3;
++
++    double p_bucket[5] = { 0.55, 0.70, 0.80, 0.88, 0.93 };
++    double a_mtp       = 1.50;
++
++    uint64_t steps_suffix = 0;
++    uint64_t steps_mtp    = 0;
++    uint64_t sum_suffix_draft = 0;
++    uint64_t sum_suffix_acc   = 0;
++    uint64_t sum_mtp_acc      = 0;
++    uint64_t sum_mtp_draft    = 0;
++    uint64_t probe_counter    = 0;
++
++    hybrid_suffix_state(const hybrid_suffix_config & c, uint32_t n_seq) : cfg(c), seqs(n_seq), last_batch(n_seq, 0) {}
++    ~hybrid_suffix_state() {
++        if (steps_suffix + steps_mtp > 0) {
++            log_stats();
++        }
++    }
++
++    int32_t max_draft() const { return cfg.max_draft; }
++
++    static uint64_t hash3(llama_token a, llama_token b, llama_token c) {
++        uint64_t h = 1469598103934665603ULL;
++        const uint64_t vals[3] = { (uint64_t) (uint32_t) a, (uint64_t) (uint32_t) b, (uint64_t) (uint32_t) c };
++        for (uint64_t v : vals) {
++            h ^= v;
++            h *= 1099511628211ULL;
++        }
++        return h;
++    }
++
++    static int bucket_index(int d) {
++        if (d <= 3) return 0;
++        if (d == 4) return 1;
++        if (d == 5) return 2;
++        if (d <= 8) return 3;
++        return 4;
++    }
++
++    void reset_seq(seq_state & st, size_t reserve_n) {
++        st.history.clear();
++        st.index.clear();
++        st.index.reserve(std::max<size_t>(16, reserve_n));
++        st.suffix_pending = false;
++        st.suffix_bucket = -1;
++        st.suffix_drafted = 0;
++    }
++
++    void append_token(seq_state & st, llama_token tok) {
++        st.history.push_back(tok);
++        const size_t n = st.history.size();
++        if (n >= (size_t) k_match_window) {
++            const size_t p = n - k_match_window;
++            const uint64_t key = hash3(st.history[p], st.history[p + 1], st.history[p + 2]);
++            st.index[key].add((uint32_t) p);
++        }
++    }
++
++    void begin(llama_seq_id seq_id, const llama_tokens & prompt) {
++        if (!cfg.enabled || seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) return;
++        auto & st = seqs[seq_id];
++        reset_seq(st, prompt.size() + 1);
++        for (llama_token tok : prompt) {
++            append_token(st, tok);
++        }
++    }
++
++    void sync_history(seq_state & st, const llama_tokens & prompt, llama_token id_last) {
++        const size_t np = prompt.size();
++        if (st.history.size() == np + 1 && st.history.back() == id_last &&
++                std::equal(st.history.begin(), st.history.begin() + np, prompt.begin())) {
++            return;
++        }
++        if (!st.history.empty() && st.history.size() <= np &&
++                std::equal(st.history.begin(), st.history.end(), prompt.begin())) {
++            for (size_t i = st.history.size(); i < np; ++i) {
++                append_token(st, prompt[i]);
++            }
++            append_token(st, id_last);
++            return;
++        }
++        reset_seq(st, np + 1);
++        for (llama_token tok : prompt) {
++            append_token(st, tok);
++        }
++        append_token(st, id_last);
++    }
++
++    bool query(seq_state & st, int max_cap, llama_tokens & out_tokens, int & out_d, int & out_bucket, double & out_agree) const {
++        const auto & H = st.history;
++        const size_t N = H.size();
++        if (N < (size_t) (2 * k_match_window + 1) || max_cap < 1) {
++            return false;
++        }
++        const size_t cur_trig = N - k_match_window;
++        const uint64_t key = hash3(H[cur_trig], H[cur_trig + 1], H[cur_trig + 2]);
++        const auto it = st.index.find(key);
++        if (it == st.index.end()) {
++            return false;
++        }
++
++        std::vector<candidate> cands;
++        cands.reserve(it->second.count);
++        for (int bi = 0; bi < it->second.count; ++bi) {
++            const uint32_t pos = it->second.pos[bi];
++            if ((size_t) pos + k_match_window >= cur_trig) {
++                continue; // require strictly non-overlapping earlier occurrence
++            }
++            if (H[pos] != H[cur_trig] || H[pos + 1] != H[cur_trig + 1] || H[pos + 2] != H[cur_trig + 2]) {
++                continue;
++            }
++            size_t hp = pos;
++            size_t cp = cur_trig;
++            int d = k_match_window;
++            while (d < k_max_match && hp > 0 && cp > 0 && H[hp - 1] == H[cp - 1]) {
++                hp--;
++                cp--;
++                d++;
++            }
++            if (d < cfg.min_match) {
++                continue;
++            }
++            // continuation starts after the historical 3-token trigger and must end before the current matched suffix
++            const int avail = (int) (N - (size_t) d) - (int) (pos + k_match_window);
++            if (avail < 1) {
++                continue;
++            }
++            candidate cand;
++            cand.pos = pos;
++            cand.d = d;
++            cand.avail = avail;
++            cand.next_tok = H[pos + k_match_window];
++            cands.push_back(cand);
++        }
++        if (cands.empty()) {
++            return false;
++        }
++
++        int best_d = -1;
++        size_t best_idx = 0;
++        for (size_t i = 0; i < cands.size(); ++i) {
++            if (cands[i].d > best_d || (cands[i].d == best_d && cands[i].pos > cands[best_idx].pos)) {
++                best_d = cands[i].d;
++                best_idx = i;
++            }
++        }
++        const candidate & chosen = cands[best_idx];
++        int agree_n = 0;
++        for (const auto & c : cands) {
++            if (c.next_tok == chosen.next_tok) agree_n++;
++        }
++        out_agree = (double) agree_n / (double) cands.size();
++        out_d = chosen.d;
++        out_bucket = bucket_index(chosen.d);
++        const int L = std::min(max_cap, chosen.avail);
++        if (L < 1) {
++            return false;
++        }
++        out_tokens.clear();
++        out_tokens.reserve(L);
++        for (int i = 0; i < L; ++i) {
++            out_tokens.push_back(H[chosen.pos + k_match_window + i]);
++        }
++        return true;
++    }
++
++    bool try_suffix(llama_seq_id seq_id, common_speculative_draft_params & dp) {
++        if (!cfg.enabled || cfg.max_draft <= 0 || !dp.drafting || !dp.prompt || !dp.result) {
++            return false;
++        }
++        if (seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) {
++            return false;
++        }
++        auto & st = seqs[seq_id];
++        st.suffix_pending = false;
++        sync_history(st, *dp.prompt, dp.id_last);
++
++        int max_cap = cfg.max_draft;
++        if (dp.n_max > 0) max_cap = std::min(max_cap, dp.n_max);
++        if (max_cap <= 0) {
++            return false;
++        }
++
++        llama_tokens continuation;
++        int d = 0;
++        int bucket_idx = 0;
++        double agree = 1.0;
++        if (!query(st, max_cap, continuation, d, bucket_idx, agree)) {
++            return false;
++        }
++
++        const int L = (int) continuation.size();
++        if (cfg.probe) {
++            const int want = (int) (probe_counter % (uint64_t) std::max(1, cfg.max_draft)) + 1;
++            probe_counter++;
++            const int k = std::min(L, want);
++            dp.result->assign(continuation.begin(), continuation.begin() + k);
++            if (dp.result_q) dp.result_q->clear();
++            st.suffix_pending = true;
++            st.suffix_bucket = bucket_idx;
++            st.suffix_drafted = k;
++            return true;
++        }
++
++        if (cfg.gap_opt && cfg.fixed_k > 0) {
++            if (L < cfg.fixed_k) {
++                return false;
++            }
++            dp.result->assign(continuation.begin(), continuation.begin() + cfg.fixed_k);
++            if (dp.result_q) dp.result_q->clear();
++            st.suffix_pending = true;
++            st.suffix_bucket = bucket_idx;
++            st.suffix_drafted = cfg.fixed_k;
++            return true;
++        }
++
++        const double p_b = p_bucket[bucket_idx];
++        const double p_eff = std::clamp(p_b * (0.7 + 0.3 * agree), 0.05, 0.98);
++        const int last_b = seq_id < (llama_seq_id) last_batch.size() ? last_batch[seq_id] : 0;
++        const double switch_cost = cfg.gap_opt ? cfg.switch_cost : 0.0;
++        double best_gain = -1.0;
++        int best_k = 1;
++        double p_pow = 1.0;
++        double exp_acc = 0.0;
++        for (int k = 1; k <= L; ++k) {
++            p_pow *= p_eff;
++            exp_acc += p_pow;
++            const double eff_cost = cfg.cost[k] + ((last_b != 0 && last_b != k + 1) ? switch_cost : 0.0);
++            const double gain = (1.0 + exp_acc) / eff_cost;
++            if (gain > best_gain) {
++                best_gain = gain;
++                best_k = k;
++            }
++        }
++        const int mtp_batch = last_mtp_batch > 0 ? last_mtp_batch : 3;
++        const double eff_mtp_cost = cfg.mtp_cost + ((last_b != 0 && last_b != mtp_batch) ? switch_cost : 0.0);
++        const double g_mtp = (1.0 + a_mtp) / eff_mtp_cost;
++        if (best_gain >= g_mtp * cfg.gain_margin) {
++            dp.result->assign(continuation.begin(), continuation.begin() + best_k);
++            if (dp.result_q) dp.result_q->clear();
++            st.suffix_pending = true;
++            st.suffix_bucket = bucket_idx;
++            st.suffix_drafted = best_k;
++            return true;
++        }
++        return false;
++    }
++
++    bool has_pending_suffix(llama_seq_id seq_id) const {
++        return seq_id >= 0 && seq_id < (llama_seq_id) seqs.size() && seqs[seq_id].suffix_pending;
++    }
++
++    void accept_suffix(llama_seq_id seq_id, uint16_t n_accepted) {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) return;
++        auto & st = seqs[seq_id];
++        const int drafted = st.suffix_drafted;
++        const int bidx = st.suffix_bucket;
++        st.suffix_pending = false;
++        st.suffix_drafted = 0;
++        st.suffix_bucket = -1;
++        if (seq_id < (llama_seq_id) last_batch.size()) {
++            last_batch[seq_id] = drafted > 0 ? drafted + 1 : 0;
++        }
++        if (drafted <= 0 || bidx < 0 || bidx >= 5) return;
++
++        const int acc = std::min<int>(n_accepted, drafted);
++        const double ratio = (double) acc / (double) drafted;
++        p_bucket[bidx] = std::clamp((1.0 - k_ewma_alpha) * p_bucket[bidx] + k_ewma_alpha * ratio, 0.15, 0.98);
++        steps_suffix++;
++        sum_suffix_draft += (uint64_t) drafted;
++        sum_suffix_acc += (uint64_t) acc;
++        maybe_log_stats();
++    }
++
++    void accept_mtp(llama_seq_id seq_id, uint16_t n_accepted, uint32_t n_drafted) {
++        if (n_drafted > 0) {
++            last_mtp_batch = (int) n_drafted + 1;
++            if (seq_id >= 0 && seq_id < (llama_seq_id) last_batch.size()) {
++                last_batch[seq_id] = last_mtp_batch;
++            }
++        }
++        const double obs = (double) n_accepted;
++        a_mtp = std::clamp((1.0 - k_ewma_alpha) * a_mtp + k_ewma_alpha * obs, 0.0, 7.0);
++        steps_mtp++;
++        sum_mtp_acc += (uint64_t) n_accepted;
++        sum_mtp_draft += (uint64_t) n_drafted;
++        maybe_log_stats();
++    }
++
++    void maybe_log_stats() const {
++        const uint64_t total = steps_suffix + steps_mtp;
++        if (total > 0 && total % 500 == 0) {
++            log_stats();
++        }
++    }
++
++    void log_stats() const {
++        const uint64_t total = steps_suffix + steps_mtp;
++        if (total == 0) return;
++        const double suffix_share = 100.0 * (double) steps_suffix / (double) total;
++        const double avg_draft = steps_suffix > 0 ? (double) sum_suffix_draft / (double) steps_suffix : 0.0;
++        const double avg_acc = steps_suffix > 0 ? (double) sum_suffix_acc / (double) steps_suffix : 0.0;
++        const double rate = sum_suffix_draft > 0 ? 100.0 * (double) sum_suffix_acc / (double) sum_suffix_draft : 0.0;
++        LOG_WRN("hybrid_suffix: stats steps_suffix=%llu steps_mtp=%llu suffix_share=%.1f%% suffix_avg_draft=%.2f suffix_avg_acc=%.2f (rate=%.1f%%) mtp_avg_acc=%.2f\n",
++                (unsigned long long) steps_suffix,
++                (unsigned long long) steps_mtp,
++                suffix_share, avg_draft, avg_acc, rate, a_mtp);
++    }
++};
++
+ // state of an implementation of speculative decoding
+ //
+ // each implementation has a unique type and a state that is implementation-specific
+@@ -2944,6 +3422,10 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    // optional Qwen4 Hybrid SuffixDecoding + EVICT path (nullptr when disabled)
++    std::unique_ptr<hybrid_suffix_state> hybrid;
++    std::vector<int32_t> last_draft_len;
+ };
+ 
+ static common_ngram_map get_common_ngram_map(
+@@ -3113,6 +3595,11 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+         }
+     }
+ 
++    const auto & hcfg = hybrid_suffix_get_config();
++    if (hcfg.enabled) {
++        n_max = std::max(n_max, hcfg.max_draft);
++    }
++
+     return n_max;
+ }
+ 
+@@ -3127,6 +3614,10 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
+         n_max = std::max(n_max, std::max(0, impl->n_max));
+     }
+ 
++    if (spec->hybrid) {
++        n_max = std::max(n_max, spec->hybrid->max_draft());
++    }
++
+     return n_max;
+ }
+ 
+@@ -3375,6 +3866,11 @@ common_speculative_output_limits common_speculative_get_output_limits(
+ // initialization of the speculative decoding system
+ //
+ common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
++    const auto & hybrid_cfg = hybrid_suffix_get_config();
++    if (hybrid_cfg.enabled) {
++        hybrid_suffix_log_startup_once(hybrid_cfg);
++    }
++
+     // Compute the implementations to use based on the config and their order of preference
+     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
+     {
+@@ -3545,7 +4041,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         /* .impls       = */ std::move(impls),
+         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+         /* .synth_probs = */ {},
++        /* .hybrid      = */ nullptr,
++        /* .last_draft_len = */ {},
+     });
++    if (hybrid_cfg.enabled) {
++        result->hybrid = std::make_unique<hybrid_suffix_state>(hybrid_cfg, n_seq);
++        result->last_draft_len.assign(n_seq, 0);
++    }
+ 
+     const int32_t n_max_configured = common_speculative_n_max(&params);
+     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+@@ -3597,6 +4099,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         return;
+     }
+ 
++    if (spec->hybrid) {
++        spec->hybrid->begin(seq_id, prompt);
++    }
++
+     for (auto & impl : spec->impls) {
+         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
+         impl->begin(seq_id, prompt);
+@@ -3618,6 +4124,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     return result;
+ }
+ 
++bool common_speculative_hybrid_has_pending(common_speculative * spec, llama_seq_id seq_id) {
++    return spec != nullptr && spec->hybrid != nullptr && spec->hybrid->has_pending_suffix(seq_id);
++}
++
+ void common_speculative_draft(common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+@@ -3625,6 +4135,22 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+     auto & dparams = spec->dparams;
+ 
++    if (spec->hybrid) {
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++            spec->last_draft_len[seq_id] = 0;
++            if (spec->hybrid->try_suffix(seq_id, dp)) {
++                // suffix chosen: skip all GPU draft implementations (draft-mtp) for this seq
++                dp.drafting = false;
++                spec->impl_last[seq_id] = nullptr;
++                spec->last_draft_len[seq_id] = (int32_t) dp.result->size();
++            }
++        }
++    }
++
+     {
+         int n_drafting = 0;
+ 
+@@ -3682,6 +4208,9 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+                     // remember which implementation was used
+                     spec->impl_last[seq_id] = impl.get();
++                    if (spec->hybrid) {
++                        spec->last_draft_len[seq_id] = (int32_t) result.size();
++                    }
+ 
+                     impl->n_gen_drafts++;
+                     impl->n_gen_tokens += result.size();
+@@ -3709,6 +4238,15 @@ void common_speculative_draft(common_speculative * spec) {
+ }
+ 
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
++    if (spec->hybrid && spec->hybrid->has_pending_suffix(seq_id)) {
++        spec->hybrid->accept_suffix(seq_id, n_accepted);
++        // keep the fallback draft-mtp state (pending_h / verify rows) in sync
++        for (auto & impl_other : spec->impls) {
++            impl_other->accept(seq_id, n_accepted, true);
++        }
++        return;
++    }
++
+     common_speculative_impl * impl = spec->impl_last[seq_id];
+ 
+     if (impl == nullptr) {
+@@ -3742,6 +4280,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+             impl_other->accept(seq_id, n_accepted, true);
+         }
+     }
++
++    if (spec->hybrid && impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
++        const int32_t drafted = seq_id < (llama_seq_id) spec->last_draft_len.size() ? spec->last_draft_len[seq_id] : 0;
++        spec->hybrid->accept_mtp(seq_id, n_accepted, drafted > 0 ? (uint32_t) drafted : 0u);
++    }
+ }
+ 
+ // TODO: support the case of more than one speculative implementations having a state
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..f5d3981ae 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -23,6 +23,9 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
+ // convert type to string
+ std::string common_speculative_type_to_str(enum common_speculative_type type);
+ 
++// max draft length of the optional Hybrid SuffixDecoding path (0 if disabled)
++int32_t common_speculative_hybrid_max_draft();
++
+ // return the max number of draft tokens based on the speculative parameters
+ int32_t common_speculative_n_max(const common_params_speculative * spec);
+ 
+@@ -92,6 +95,9 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
++// diagnostic: whether the previous draft for this sequence came from the Hybrid Suffix path
++bool common_speculative_hybrid_has_pending(common_speculative * spec, llama_seq_id seq_id);
++
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 019f4141c..c02edabd1 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2699,17 +2699,26 @@ bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
+ 
+ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     GGML_ASSERT(sched);
++    static const bool qprof = []() { const char * e = getenv("QWEN4_CPU_GAP_PROFILE"); return e && atoi(e) != 0; }();
++    const int64_t t0 = qprof ? ggml_time_us() : 0;
+     ggml_backend_sched_fit_graph(sched, graph);
++    const int64_t t1 = qprof ? ggml_time_us() : 0;
+     GGML_ASSERT(!sched->is_alloc);
+ 
+     sched->cur_copy = sched->next_copy;
+     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+ 
+     ggml_backend_sched_split_graph(sched, graph);
++    const int64_t t2 = qprof ? ggml_time_us() : 0;
+ 
+     if (!ggml_backend_sched_alloc_splits(sched)) {
+         return false;
+     }
++    if (qprof) {
++        const int64_t t3 = ggml_time_us();
++        fprintf(stderr, "qwen4_sched: fit_us=%lld split_us=%lld alloc_splits_us=%lld\n",
++                (long long)(t1-t0), (long long)(t2-t1), (long long)(t3-t2));
++    }
+ 
+     sched->is_alloc = true;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2c04a2797..d49b03469 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -880,6 +880,10 @@ struct vk_device_struct {
+     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
+ 
+     bool serialize_submissions {};
++    // QWEN4 Task 29: prefill-only queue drain controls (0=off, 1=per-submit, 2=graph_end)
++    int prefill_drain_mode {};
++    int64_t prefill_drain_min_batch {32};
++    bool prefill_drain_log {};
+ 
+     const ggml_cgraph * diag_cgraph {};
+     int diag_prev_start = -1;
+@@ -1416,6 +1420,9 @@ struct ggml_backend_vk_context {
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
++    bool prefill_drain_serialize {};
++    uint64_t prefill_drain_count {};
++    uint64_t prefill_drain_log_count {};
+     // Set before op_add and unset after op_rms_norm to indicate that the add should
+     // write partial sums to accumulate the square of the vector components
+     bool do_add_rms_partials_offset_calculation;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 494a12532..908c75a79 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3717,9 +3717,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     uint32_t rm_kq_int = 1;
+     auto const &rm_iq_int = [](uint32_t i) { return i == 0 ? 8u : 4u; };
+     if (device->vendor_id == VK_VENDOR_ID_AMD) {
++        rm_kq = 4; // T31 exp: rows per workgroup 2 -> 4 on AMD
+         if (device->architecture == AMD_GCN) {
+             rm_stdq = 2;
+-            rm_kq = 4;
+             rm_stdq_int = 4;
+         }
+     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+@@ -5233,7 +5233,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->allow_sysmem_fallback = GGML_VK_ALLOW_SYSMEM_FALLBACK != nullptr;
+ 
+         const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
+-        device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
++        const char* QWEN4_SUFFIX_GAP_OPT = getenv("QWEN4_SUFFIX_GAP_OPT");
++        device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr ||
++            (QWEN4_SUFFIX_GAP_OPT != nullptr && atoi(QWEN4_SUFFIX_GAP_OPT) != 0);
+         device->disable_narrow_mul_mat = getenv("GGML_VK_DISABLE_NARROW_MUL_MAT") != nullptr;
+ 
+         bool fp16_storage = false;
+@@ -6279,6 +6281,32 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
+ 
++        // QWEN4 Task 29: prefill-only queue drain controls. Unset keeps exact default behavior.
++        device->prefill_drain_mode = 0;
++        if (const char * drain_mode = getenv("QWEN4_VK_PREFILL_DRAIN_MODE")) {
++            if (strcmp(drain_mode, "submit") == 0) {
++                device->prefill_drain_mode = 1;
++            } else if (strcmp(drain_mode, "graph_end") == 0) {
++                device->prefill_drain_mode = 2;
++            }
++        }
++        device->prefill_drain_min_batch = 32;
++        if (const char * drain_min_batch = getenv("QWEN4_VK_PREFILL_DRAIN_MIN_BATCH")) {
++            char * end = nullptr;
++            const long parsed = strtol(drain_min_batch, &end, 10);
++            if (end != drain_min_batch && parsed > 0) {
++                device->prefill_drain_min_batch = (int64_t) parsed;
++            }
++        }
++        device->prefill_drain_log = false;
++        if (const char * drain_log = getenv("QWEN4_VK_PREFILL_DRAIN_LOG")) {
++            device->prefill_drain_log = strcmp(drain_log, "0") != 0;
++        }
++        if (device->prefill_drain_log) {
++            GGML_LOG_INFO("ggml_vulkan: QWEN4 prefill drain mode=%d min_batch=%lld log=%d\n",
++                          device->prefill_drain_mode, (long long) device->prefill_drain_min_batch, (int) device->prefill_drain_log);
++        }
++
+         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
+         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
+         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
+@@ -15846,7 +15874,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+             memset(mset.dst, mset.val, mset.n);
+         }
+ 
+-        if (ctx->device->serialize_submissions) {
++        if (ctx->device->serialize_submissions || ctx->prefill_drain_serialize) {
+             ggml_vk_submit(subctx, ctx->fence);
+         } else if (almost_ready && !ctx->almost_ready_fence_pending) {
+             ggml_vk_submit(subctx, ctx->almost_ready_fence);
+@@ -17403,10 +17431,39 @@ static int32_t find_first_set(uint32_t x) {
+     return ret;
+ }
+ 
++static int64_t ggml_vk_graph_max_batch(const ggml_cgraph * cgraph) {
++    int64_t max_batch = 0;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        if (node->op == GGML_OP_MUL_MAT) {
++            const ggml_tensor * src0 = node->src[0];
++            const ggml_tensor * src1 = node->src[1];
++            // Only model weight matmuls carry the token count in src1->ne[1].
++            // Non-weight MUL_MATs (scores/logits/etc.) can have unrelated second dims.
++            if (src0 && src1 && ggml_is_quantized(src0->type) && src1->ne[1] > max_batch) {
++                max_batch = src1->ne[1];
++            }
++        } else if (node->op == GGML_OP_MUL_MAT_ID) {
++            const ggml_tensor * src0 = node->src[0];
++            const ggml_tensor * ids = node->src[2];
++            if (src0 && ids && ggml_is_quantized(src0->type) && ids->ne[1] > max_batch) {
++                max_batch = ids->ne[1];
++            }
++        }
++    }
++    return max_batch;
++}
++
+ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    const bool prefill_drain_configured = ctx->device->prefill_drain_mode != 0 || ctx->device->prefill_drain_log;
++    const int64_t graph_max_batch = prefill_drain_configured ? ggml_vk_graph_max_batch(cgraph) : 0;
++    const bool graph_is_prefill = prefill_drain_configured && graph_max_batch >= ctx->device->prefill_drain_min_batch;
++    ctx->prefill_drain_serialize = ctx->device->prefill_drain_mode == 1 && graph_is_prefill;
++    ctx->prefill_drain_count = 0;
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+@@ -17510,7 +17567,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
+ 
+     auto const submit_after = [&](int start, int end) {
+-        if (ctx->device->serialize_submissions) {
++        if (ctx->device->serialize_submissions || ctx->prefill_drain_serialize) {
+             try {
+                 auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
+                 if (res != vk::Result::eSuccess) {
+@@ -17529,6 +17586,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             ctx->device->diag_cgraph = cgraph;
+             ctx->device->diag_prev_start = start;
+             ctx->device->diag_prev_end = end;
++            if (ctx->prefill_drain_serialize && !ctx->device->serialize_submissions) {
++                ctx->prefill_drain_count++;
++            }
+         }
+         first_node_in_batch = true;
+         submitted_nodes = 0;
+@@ -17930,6 +17990,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->perf_logger->print_timings();
+     }
+ 
++    if (ctx->device->prefill_drain_mode == 2 && graph_is_prefill) {
++        ggml_vk_synchronize(ctx);
++        ctx->prefill_drain_count++;
++    }
++
++    if (ctx->device->prefill_drain_log && ctx->prefill_drain_log_count < 64) {
++        fprintf(stderr, "T29_PREFILL_DRAIN max_batch=%lld is_prefill=%d mode=%d drains=%llu nodes=%d\n",
++                (long long) graph_max_batch, (int) graph_is_prefill, ctx->device->prefill_drain_mode,
++                (unsigned long long) ctx->prefill_drain_count, cgraph->n_nodes);
++        fflush(stderr);
++        ctx->prefill_drain_log_count++;
++    }
++    ctx->prefill_drain_serialize = false;
++
+     if (!ctx->device->support_async) {
+         ggml_vk_synchronize(ctx);
+     }
+diff --git a/include/qwen4-gap-profile.h b/include/qwen4-gap-profile.h
+new file mode 100644
+index 000000000..e69404971
+--- /dev/null
++++ b/include/qwen4-gap-profile.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <cstdint>
++
++struct qwen4_gap_profile_data {
++    int64_t t_decode_total_us = 0;
++    int64_t t_batch_init_us = 0;
++    int64_t t_mem_init_us = 0;
++    int64_t t_mctx_apply_us = 0;
++    int64_t t_graph_build_us = 0;
++    int64_t t_sched_alloc_us = 0;
++    int64_t t_set_inputs_us = 0;
++    int64_t t_graph_compute_us = 0;
++    int64_t t_logits_copy_us = 0;
++    int64_t t_decode_tail_us = 0;
++    int64_t t_process_us = 0;
++    int64_t t_sync_us = 0;
++    int64_t t_probe_us = 0;
++    int64_t t_draft_us = 0;
++    int draft_src = 0; // 0 = none, 1 = MTP, 2 = SUFFIX
++    int64_t t_verify_sample_us = 0;
++    int64_t t_rollback_us = 0;
++    int64_t t_post_decode_us = 0;
++    int64_t t_step_total_us = 0;
++    int can_reuse = 0;
++    int prev_batch = 0;
++    int n_tokens = 0;
++    int n_outputs = 0;
++    int64_t graph_nodes = 0;
++    char reuse_fail[160] = { 0 };
++};
++
++extern "C" {
++#if defined(__GNUC__)
++__attribute__((visibility("default")))
++#endif
++qwen4_gap_profile_data * qwen4_gap_profile_get();
++
++#if defined(__GNUC__)
++__attribute__((visibility("default")))
++#endif
++int qwen4_gap_profile_on();
++}
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f074ae53a..0a03ae53e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-context.h"
++#include "../include/qwen4-gap-profile.h"
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -27,6 +28,29 @@
+ // llama_context
+ //
+ 
++static qwen4_gap_profile_data g_qwen4_gap_profile_data {};
++
++static const bool g_qwen4_gap_profile_enabled = []() -> bool {
++    const char * env = getenv("QWEN4_CPU_GAP_PROFILE");
++    return env != nullptr && atoi(env) != 0;
++}();
++
++extern "C" {
++#if defined(__GNUC__)
++__attribute__((visibility("default")))
++#endif
++qwen4_gap_profile_data * qwen4_gap_profile_get() {
++    return &g_qwen4_gap_profile_data;
++}
++
++#if defined(__GNUC__)
++__attribute__((visibility("default")))
++#endif
++int qwen4_gap_profile_on() {
++    return g_qwen4_gap_profile_enabled ? 1 : 0;
++}
++}
++
+ // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
+ // without this check, an arch that skips the transform helpers loads and computes wrong results
+ static void llama_verify_hadamard_graph(
+@@ -2044,11 +2068,17 @@ bool llama_context::set_adapter_cvec(
+ }
+ 
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    const bool qgap = g_qwen4_gap_profile_enabled;
++    qwen4_gap_profile_data * qgp = qgap ? &g_qwen4_gap_profile_data : nullptr;
++    const int64_t qgap_t_apply = qgap ? ggml_time_us() : 0;
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+         return nullptr;
+     }
++    if (qgap) {
++        qgp->t_mctx_apply_us += ggml_time_us() - qgap_t_apply;
++    }
+ 
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+@@ -2057,8 +2087,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
++    const bool qgap_reuse_ok = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get());
++    if (qgap) {
++        qgp->can_reuse = qgap_reuse_ok ? 1 : 0;
++        qgp->prev_batch = (int) res->get_params().ubatch.n_tokens;
++        qgp->n_tokens = (int) ubatch.n_tokens;
++        qgp->n_outputs = (int) n_outputs;
++        if (!qgap_reuse_ok) {
++            std::string why;
++            if (graph_reuse_disable) {
++                why = "graph_reuse_disable";
++            } else if (gf_res_prev_active != res) {
++                why = "prev_active_null";
++            } else if (!ggml_backend_sched_can_reuse(sched.get())) {
++                why = "sched_cannot_reuse";
++            } else {
++                why = res->reuse_fail_reason(gparams);
++            }
++            snprintf(qgp->reuse_fail, sizeof(qgp->reuse_fail), "%s", why.c_str());
++        } else {
++            snprintf(qgp->reuse_fail, sizeof(qgp->reuse_fail), "none");
++        }
++    }
++
+     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
++    if (qgap_reuse_ok) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -2066,6 +2119,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         gf_res_prev_active = nullptr;
+         res->reset();
+ 
++        const int64_t qgap_t_build = qgap ? ggml_time_us() : 0;
+         ggml_backend_sched_reset(sched.get());
+         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+@@ -2085,7 +2139,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             ret = GGML_STATUS_FAILED;
+             return nullptr;
+         }
++        if (qgap) {
++            qgp->t_graph_build_us += ggml_time_us() - qgap_t_build;
++            qgp->graph_nodes = ggml_graph_n_nodes(gf);
++        }
+ 
++        const int64_t qgap_t_alloc = qgap ? ggml_time_us() : 0;
+         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+@@ -2095,21 +2154,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             ret = GGML_STATUS_ALLOC_FAILED;
+             return nullptr;
+         }
++        if (qgap) {
++            qgp->t_sched_alloc_us += ggml_time_us() - qgap_t_alloc;
++        }
+ 
+         gf_res_prev_active = res;
+     }
+ 
+     // set the input data for the input tensors
+     {
++        const int64_t qgap_t_inputs = qgap ? ggml_time_us() : 0;
+         //const auto t_start_us = ggml_time_us();
+ 
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+         res->set_inputs(&ubatch);
+ 
++        if (qgap) {
++            qgp->t_set_inputs_us += ggml_time_us() - qgap_t_inputs;
++        }
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const int64_t qgap_t_compute = qgap ? ggml_time_us() : 0;
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (qgap) {
++        qgp->t_graph_compute_us += ggml_time_us() - qgap_t_compute;
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+@@ -2390,6 +2460,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         return encode(batch_inp);
+     }
+ 
++    const bool qgap = g_qwen4_gap_profile_enabled;
++    const int64_t qgap_t_start = qgap ? ggml_time_us() : 0;
++    qwen4_gap_profile_data * qgp = qgap ? &g_qwen4_gap_profile_data : nullptr;
++    if (qgap) {
++        qgp->t_decode_total_us = 0;
++        qgp->t_batch_init_us = 0;
++        qgp->t_mem_init_us = 0;
++        qgp->t_mctx_apply_us = 0;
++        qgp->t_graph_build_us = 0;
++        qgp->t_sched_alloc_us = 0;
++        qgp->t_set_inputs_us = 0;
++        qgp->t_graph_compute_us = 0;
++        qgp->t_logits_copy_us = 0;
++        qgp->t_decode_tail_us = 0;
++        qgp->can_reuse = 0;
++        qgp->prev_batch = 0;
++        qgp->n_tokens = 0;
++        qgp->n_outputs = 0;
++        qgp->graph_nodes = 0;
++        qgp->reuse_fail[0] = '\0';
++    }
++
++
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+         return -1;
+@@ -2512,6 +2605,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     output_swaps.clear();
+     embd_batch_idxs.clear();
+ 
++    const int64_t qgap_t_before_mem = qgap ? ggml_time_us() : 0;
++
+     sched_reserve();
+ 
+     bool did_optimize = false;
+@@ -2570,6 +2665,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         return -2;
+     };
+ 
++    if (qgap) {
++        qgp->t_batch_init_us = qgap_t_before_mem - qgap_t_start;
++        qgp->t_mem_init_us = ggml_time_us() - qgap_t_before_mem;
++    }
++
+     // start a new sampling transaction for this logical batch
+     for (const auto & entry : sampling.samplers) {
+         llama_sampler_backend_begin(entry.second);
+@@ -2671,6 +2771,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
+         //}
+ 
++        const int64_t qgap_t_extract = qgap ? ggml_time_us() : 0;
+         auto * t_logits  = res->get_logits();
+         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+@@ -2799,10 +2900,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+         }
+ 
++        if (qgap) {
++            qgp->t_logits_copy_us += ggml_time_us() - qgap_t_extract;
++        }
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
+ 
++    const int64_t qgap_t_tail = qgap ? ggml_time_us() : 0;
++
+     if (layer_inp_dev && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+     }
+@@ -2880,6 +2986,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // wait for the computation to finish (automatically done when obtaining the model output)
+     //synchronize();
+ 
++    if (qgap) {
++        const int64_t qgap_t_end = ggml_time_us();
++        qgp->t_decode_tail_us = qgap_t_end - qgap_t_tail;
++        qgp->t_decode_total_us = qgap_t_end - qgap_t_start;
++    }
++
+     return 0;
+ }
+ 
+@@ -3297,7 +3409,8 @@ ggml_cgraph * llama_context::graph_reserve(
+ 
+     auto * res = gf_res_reserve.get();
+ 
+-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
++    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
++    gparams.is_reserve = true;
+ 
+     res->reset();
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index daf61d0ae..d99ea226a 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -26,6 +26,7 @@
+ #include <random>
+ #include <sstream>
+ #include <string>
++#include <typeinfo>
+ #include <unordered_set>
+ 
+ // dedup helpers
+@@ -1709,6 +1710,52 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     }
+ }
+ 
++std::string llm_graph_result::reuse_fail_reason(const llm_graph_params & other) const {
++    const auto & a = params.ubatch;
++    const auto & b = other.ubatch;
++    if (a.n_tokens != b.n_tokens) return "ubatch_n_tokens(" + std::to_string(a.n_tokens) + "->" + std::to_string(b.n_tokens) + ")";
++    if (a.n_seq_tokens != b.n_seq_tokens) return "ubatch_n_seq_tokens(" + std::to_string(a.n_seq_tokens) + "->" + std::to_string(b.n_seq_tokens) + ")";
++    if (a.n_seqs != b.n_seqs) return "ubatch_n_seqs";
++    if (a.n_seqs_unq != b.n_seqs_unq) return "ubatch_n_seqs_unq";
++    if (a.equal_seqs() != b.equal_seqs()) return "ubatch_equal_seqs";
++    if (a.is_mixed() != b.is_mixed()) return "ubatch_mixed";
++    if ((a.embd_state != nullptr) != (b.embd_state != nullptr)) return "ubatch_embd_state";
++    if ((a.embd_row != nullptr) != (b.embd_row != nullptr)) return "ubatch_embd_row";
++    if (params.n_outputs != other.n_outputs) return "n_outputs(" + std::to_string(params.n_outputs) + "->" + std::to_string(other.n_outputs) + ")";
++    if (!llm_graph_params::samplers_equal(params.samplers, other.samplers)) return "samplers";
++    if (other.samplers.size() > 0) {
++        if (a.data && b.data) {
++            for (uint32_t i = 0; i < b.n_tokens; ++i) {
++                if (a.output[i] != b.output[i]) return "ubatch_output_flags";
++                if (a.seq_id[i][0] != b.seq_id[i][0]) return "ubatch_seq_ids";
++            }
++        } else {
++            return "ubatch_data_null";
++        }
++    }
++    if (params.cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) return "nextn_layer_offset";
++    if (params.cparams.embeddings != other.cparams.embeddings) return "cparams_embeddings";
++    if (params.cparams.embeddings_nextn != other.cparams.embeddings_nextn) return "cparams_embeddings_nextn";
++    if (params.cparams.embeddings_nextn_masked != other.cparams.embeddings_nextn_masked) return "cparams_embeddings_nextn_masked";
++    if (params.cparams.causal_attn != other.cparams.causal_attn) return "cparams_causal_attn";
++    if (params.layer_inp_dev != other.layer_inp_dev) return "layer_inp_dev";
++    if (params.layer_inp_src != other.layer_inp_src) return "layer_inp_src";
++    if (params.h_nextn_dev != other.h_nextn_dev) return "h_nextn_dev";
++    if (params.h_nextn_src != other.h_nextn_src) return "h_nextn_src";
++    if (params.model != other.model) return "model";
++    if (params.gtype != other.gtype) return "gtype";
++    if (params.cvec != other.cvec) return "cvec";
++    if (params.loras != other.loras) return "loras";
++    if (params.cross != other.cross) return "cross";
++    if (!params.allow_reuse(other)) return "allow_reuse_other";
++    for (size_t i = 0; i < inputs.size(); ++i) {
++        if (!inputs[i]->can_reuse(other)) {
++            return "input_" + std::to_string(i) + "_" + std::string(typeid(*inputs[i]).name());
++        }
++    }
++    return "unknown";
++}
++
+ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
+     if (!this->params.allow_reuse(params)) {
+         if (debug > 1) {
+@@ -1772,6 +1819,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     hparams          (model.hparams),
+     cparams          (params.cparams),
+     ubatch           (params.ubatch),
++    gtype            (params.gtype),
++    is_reserve       (params.is_reserve),
+     prec_policy      (model.prec_policy),
+     n_embd           (hparams.n_embd),
+     n_layer          (hparams.n_layer()),
+@@ -2405,7 +2454,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++             int32_t   n_expert_norm) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2425,7 +2475,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         /* gate_up_exps_b */ nullptr,
+         selected_experts_in,
+         post_exp_norm,
+-        post_exp_norm_eps
++        post_exp_norm_eps,
++        n_expert_norm
+     );
+ }
+ 
+@@ -2452,11 +2503,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps_b,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++             int32_t   n_expert_norm) const {
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
++    const bool asymmetric_moe = n_expert_norm > 0 && norm_w && selected_experts_in == nullptr;
++    const int64_t n_expert_exec = asymmetric_moe ? std::min<int64_t>(n_expert_used, n_expert) : n_expert_used;
++    const int64_t n_expert_norm_eff = asymmetric_moe ? std::clamp<int64_t>(n_expert_norm, 1, n_expert) : n_expert_exec;
++    const int64_t n_expert_sel = asymmetric_moe ? std::max(n_expert_exec, n_expert_norm_eff) : n_expert_exec;
++    const int64_t n_expert_used_eff = asymmetric_moe ? n_expert_exec : n_expert_used;
+ 
+     ggml_tensor * logits = nullptr;
+ 
+@@ -2540,10 +2597,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     // select experts
++    ggml_tensor * selected_experts_all = nullptr;
+     ggml_tensor * selected_experts = selected_experts_in;
+     if (selected_experts == nullptr) {
+-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
++        if (asymmetric_moe) {
++            selected_experts_all = ggml_argsort_top_k(ctx0, selection_probs, n_expert_sel); // [n_expert_sel, n_tokens]
++            cb(selected_experts_all->src[0], "ffn_moe_argsort", il);
++            if (n_expert_exec == n_expert_sel) {
++                selected_experts = selected_experts_all;
++            } else {
++                selected_experts = ggml_cont(ctx0, ggml_view_2d(ctx0, selected_experts_all, n_expert_exec, n_tokens,
++                        selected_experts_all->nb[1], 0));
++            }
++        } else {
++            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
++            cb(selected_experts->src[0], "ffn_moe_argsort", il);
++        }
+     }
+     cb(selected_experts, "ffn_moe_topk", il);
+ 
+@@ -2553,7 +2622,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+     }
+ 
+-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
++    ggml_tensor * weights = nullptr;
++    ggml_tensor * weights_all_2d = nullptr;
++    if (asymmetric_moe && n_expert_norm_eff != n_expert_exec) {
++        ggml_tensor * weights_all = ggml_get_rows(ctx0, probs, selected_experts_all); // [1, n_expert_sel, n_tokens]
++        weights_all_2d = ggml_reshape_2d(ctx0, weights_all, n_expert_sel, n_tokens);
++        weights = (n_expert_exec == n_expert_sel)
++            ? weights_all_2d
++            : ggml_cont(ctx0, ggml_view_2d(ctx0, weights_all_2d, n_expert_exec, n_tokens, weights_all_2d->nb[1], 0));
++    } else {
++        weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used_eff, n_tokens]
++    }
+     cb(weights, "ffn_moe_weights", il);
+ 
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+@@ -2564,33 +2643,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+-        weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
+-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
++        weights = ggml_reshape_2d(ctx0, weights, n_expert_used_eff, n_tokens);
++        weights = ggml_soft_max(ctx0, weights); // [n_expert_used_eff, n_tokens]
++        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used_eff, n_tokens);
+         cb(weights, "ffn_moe_weights_softmax", il);
+     }
+ 
+     if (norm_w) {
+-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+-
+-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+-        cb(weights_sum, "ffn_moe_weights_sum", il);
+-
+-        if (arch == LLM_ARCH_DEEPSEEK41) {
+-            // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
+-            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+-        } else if (hparams.expert_weights_norm_eps > 0.0f) {
+-            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
++        weights = ggml_reshape_2d(ctx0, weights, n_expert_used_eff, n_tokens);
++
++        ggml_tensor * weights_sum = nullptr;
++        if (asymmetric_moe && n_expert_norm_eff != n_expert_exec) {
++            ggml_tensor * weights_for_norm = ggml_cont(ctx0, ggml_view_2d(ctx0, weights_all_2d, n_expert_norm_eff, n_tokens, weights_all_2d->nb[1], 0));
++            weights_sum = ggml_sum_rows(ctx0, weights_for_norm); // [1, n_tokens]
++            cb(weights_sum, "ffn_moe_weights_sum", il);
++            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
++            cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+         } else {
+-            // Avoid division by zero, clamp to smallest number representable by F16
+-            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
++            weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
++            cb(weights_sum, "ffn_moe_weights_sum", il);
++
++            if (arch == LLM_ARCH_DEEPSEEK41) {
++                // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
++                weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
++            } else if (hparams.expert_weights_norm_eps > 0.0f) {
++                weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
++            } else {
++                // Avoid division by zero, clamp to smallest number representable by F16
++                weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
++            }
++            cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+         }
+-        cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+ 
+-        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
++        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used_eff, n_tokens]
+         cb(weights, "ffn_moe_weights_norm", il);
+ 
+-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
++        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used_eff, n_tokens);
+     }
+     if (w_scale != 0.0f && w_scale != 1.0f) {
+         weights = ggml_scale(ctx0, weights, w_scale);
+@@ -2825,7 +2913,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
++    const uint32_t n_expert_used_il = (n_expert_norm > 0 && selected_experts_in == nullptr)
++        ? (uint32_t) n_expert_used_eff
++        : hparams.n_expert_used(il);
+     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 84e7e41ed..7309918d2 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -7,6 +7,7 @@
+ 
+ #include <cstdint>
+ #include <cstdlib>
++#include <string>
+ #include <vector>
+ #include <memory>
+ #include <set>
+@@ -933,6 +934,9 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    // true while building the worst-case reserve graph (graph_reserve)
++    bool is_reserve = false;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+@@ -1054,6 +1058,9 @@ public:
+     // return true if the graph was updated and can be reused
+     bool can_reuse(const llm_graph_params & params);
+ 
++    const llm_graph_params & get_params() const { return params; }
++    std::string reuse_fail_reason(const llm_graph_params & params) const;
++
+     llm_graph_input_i * add_input(llm_graph_input_ptr input);
+ 
+     void add_fused_node(llm_graph_fused_node result);
+@@ -1138,6 +1145,8 @@ struct llm_graph_context {
+     const llama_hparams & hparams;
+     const llama_cparams & cparams;
+     const llama_ubatch  & ubatch;
++    const llm_graph_type gtype;
++    const bool is_reserve;
+ 
+     const llama_prec_policy & prec_policy;
+ 
+@@ -1316,7 +1325,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++                   int32_t n_expert_norm = 0) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1341,7 +1351,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps_b = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++                   int32_t n_expert_norm = 0) const;
+ 
+     //
+     // inputs
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index c907e0f37..f419fa17b 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,9 +4,64 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cerrno>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <cstring>
+ 
++namespace {
++struct qwen4_moe_calib_config {
++    int32_t k_exec = 0;
++    int32_t k_norm = 0;
++    int32_t min_layer = 0;
++    int32_t max_tokens = 0;
++    float   w_scale = 1.0f;
++};
++
++// parse the calibration env once (lazy, thread-safe); k_exec <= 0 keeps the exact default behavior
++const qwen4_moe_calib_config & qwen4_moe_calib_get() {
++    static const qwen4_moe_calib_config cfg = [] {
++        qwen4_moe_calib_config c;
++        auto read_int = [](const char * name) -> int32_t {
++            const char * v = std::getenv(name);
++            if (!v || !*v) return 0;
++            char * end = nullptr;
++            errno = 0;
++            long x = std::strtol(v, &end, 10);
++            if (end == v || errno == ERANGE) return 0;
++            return (int32_t) x;
++        };
++        auto read_float = [](const char * name) -> float {
++            const char * v = std::getenv(name);
++            if (!v || !*v) return 1.0f;
++            char * end = nullptr;
++            errno = 0;
++            float x = std::strtof(v, &end);
++            if (end == v || errno == ERANGE) return 1.0f;
++            return x;
++        };
++        c.k_exec     = read_int("QWEN4_MOE_K_EXEC");
++        c.k_norm     = read_int("QWEN4_MOE_K_NORM");
++        c.min_layer  = read_int("QWEN4_MOE_MIN_LAYER");
++        c.max_tokens = read_int("QWEN4_MOE_MAX_TOKENS");
++        if (c.k_exec > 0) {
++            c.w_scale = read_float("QWEN4_MOE_W_SCALE");
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++void qwen4_moe_calib_log_once(const qwen4_moe_calib_config & c) {
++    static std::atomic<bool> logged{false};
++    if (c.k_exec > 0 && !logged.exchange(true)) {
++        LLAMA_LOG_WARN("qwen4exp: MoE calib enabled: k_exec=%d k_norm=%d min_layer=%d max_tokens=%d w_scale=%.4f\n",
++                c.k_exec, c.k_norm, c.min_layer, c.max_tokens, c.w_scale);
++    }
++}
++} // namespace
++
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+     if (value == 0) {
+@@ -1521,6 +1576,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
++    const auto & moe_calib = qwen4_moe_calib_get();
++    if (!model.no_alloc()) {
++        qwen4_moe_calib_log_once(moe_calib);
++    }
++    const bool moe_calib_apply =
++        moe_calib.k_exec > 0 &&
++        gtype == LLM_GRAPH_TYPE_DEFAULT &&
++        il >= moe_calib.min_layer &&
++        (is_reserve || moe_calib.max_tokens <= 0 || (int64_t) ubatch.n_tokens <= (int64_t) moe_calib.max_tokens);
++
++    int64_t moe_n_expert_used = n_expert_used;
++    int64_t moe_n_expert_norm = 0;
++    float   moe_w_scale       = hparams.expert_weights_scale;
++    if (moe_calib_apply) {
++        const int64_t k_exec = std::clamp<int64_t>(moe_calib.k_exec, 1, n_expert);
++        const int64_t k_norm = moe_calib.k_norm > 0 ? std::clamp<int64_t>(moe_calib.k_norm, 1, n_expert) : k_exec;
++        moe_n_expert_used = k_exec;
++        moe_n_expert_norm = k_norm;
++        moe_w_scale       = hparams.expert_weights_scale * moe_calib.w_scale;
++    }
++
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+             model.layers[il].ffn_gate_inp,
+@@ -1528,11 +1604,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+             model.layers[il].ffn_gate_exps,
+             model.layers[il].ffn_down_exps,
+             nullptr,
+-            n_expert, n_expert_used,
++            n_expert, moe_n_expert_used,
+             LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
++            moe_w_scale,
+             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
++            nullptr, model.layers[il].ffn_gate_up_exps, nullptr, nullptr, 1e-5f, (int32_t) moe_n_expert_norm);
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // shared experts, as in the Qwen3Next reference
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b183e84ab..922bee443 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -24,10 +24,14 @@
+ #include "mtmd.h"
+ #include "mtmd-helper.h"
+ #include "base64.hpp"
++#include "../../include/qwen4-gap-profile.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstddef>
++#include <cmath>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <deque>
+ #include <exception>
+ #include <memory>
+@@ -47,6 +51,47 @@
+ 
+ constexpr int HTTP_POLLING_SECONDS = 1;
+ 
++static bool qwen4_gap_srv_on() {
++    static const bool on = qwen4_gap_profile_on() != 0;
++    return on;
++}
++
++static qwen4_gap_profile_data g_qwen4_gap_pending {};
++static bool    g_qwen4_gap_pending_valid = false;
++static int     g_qwen4_gap_prev_batch = 0;
++static int     g_qwen4_gap_draft_src = 0;
++static int64_t g_qwen4_gap_draft_us = 0;
++static int64_t g_qwen4_gap_decode_start_us = 0;
++static int64_t g_qwen4_gap_process_us = 0;
++static int64_t g_qwen4_gap_sync_us = 0;
++static int64_t g_qwen4_gap_probe_us = 0;
++static int64_t g_qwen4_gap_verify_us = 0;
++static int64_t g_qwen4_gap_rollback_us = 0;
++static int64_t g_qwen4_gap_post_start_us = 0;
++
++static void qwen4_gap_log_step() {
++    if (!qwen4_gap_srv_on() || !g_qwen4_gap_pending_valid) {
++        return;
++    }
++    const auto & p = g_qwen4_gap_pending;
++    const char * src = p.draft_src == 2 ? "SUFFIX" : (p.draft_src == 1 ? "MTP" : "NONE");
++    fprintf(stderr,
++        "qwen4_gap: src=%s batch=%d prev_batch=%d can_reuse=%d reuse_fail=%s graph_nodes=%lld n_outputs=%d "
++        "t_draft_us=%lld t_process_us=%lld t_sync_us=%lld t_probe_us=%lld t_decode_total_us=%lld "
++        "t_batch_init_us=%lld t_mem_init_us=%lld t_mctx_apply_us=%lld t_graph_build_us=%lld "
++        "t_sched_alloc_us=%lld t_set_inputs_us=%lld t_graph_compute_us=%lld t_logits_copy_us=%lld "
++        "t_decode_tail_us=%lld t_verify_sample_us=%lld t_rollback_us=%lld t_post_decode_us=%lld t_step_total_us=%lld\n",
++        src, p.n_tokens, p.prev_batch, p.can_reuse, p.reuse_fail, (long long) p.graph_nodes, p.n_outputs,
++        (long long) p.t_draft_us, (long long) p.t_process_us, (long long) p.t_sync_us, (long long) p.t_probe_us,
++        (long long) p.t_decode_total_us, (long long) p.t_batch_init_us, (long long) p.t_mem_init_us,
++        (long long) p.t_mctx_apply_us, (long long) p.t_graph_build_us, (long long) p.t_sched_alloc_us,
++        (long long) p.t_set_inputs_us, (long long) p.t_graph_compute_us, (long long) p.t_logits_copy_us,
++        (long long) p.t_decode_tail_us, (long long) p.t_verify_sample_us, (long long) p.t_rollback_us,
++        (long long) p.t_post_decode_us, (long long) p.t_step_total_us);
++    fflush(stderr);
++    g_qwen4_gap_pending_valid = false;
++}
++
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+     if (!params.mmproj.path.empty()) {
+         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
+@@ -3059,6 +3104,116 @@ private:
+         return n_read;
+     }
+ 
++    static std::string normalize_lora_path(const std::string & path) {
++        std::error_code ec;
++        const auto absolute = std::filesystem::absolute(path, ec);
++        if (ec) {
++            return path;
++        }
++        return absolute.lexically_normal().string();
++    }
++
++    // The .bin format is unchanged. Active LoRA metadata is stored in a sidecar
++    // so a cold-restored slot can be matched against the currently loaded table.
++    bool save_slot_lora(const std::string & filepath, const server_slot & slot) const {
++        json data = {
++            { "version", 1 },
++            { "active", 0 },
++            { "loras", json::array() },
++        };
++        for (const auto & lora : slot.prompt.lora) {
++            if (lora.scale > 0.0f) {
++                data["loras"].push_back({
++                    { "path", normalize_lora_path(lora.path) },
++                    { "scale", lora.scale },
++                });
++                data["active"] = data["active"].get<int>() + 1;
++            }
++        }
++
++        const std::string sidecar = filepath + ".lora";
++        std::ofstream ofs(sidecar, std::ios::trunc);
++        if (!ofs) {
++            SLT_WRN(slot, "failed to write LoRA sidecar '%s'\n", sidecar.c_str());
++            return false;
++        }
++        ofs << data.dump(2) << '\n';
++        ofs.flush();
++        if (!ofs) {
++            SLT_WRN(slot, "failed to finish LoRA sidecar '%s'\n", sidecar.c_str());
++            return false;
++        }
++        SLT_INF(slot, "saved %d active LoRA entr%s to '%s'\n",
++                data["active"].get<int>(), data["active"].get<int>() == 1 ? "y" : "ies", sidecar.c_str());
++        return true;
++    }
++
++    void load_slot_lora(const std::string & filepath, server_slot & slot) const {
++        // Never let metadata from a previously restored prompt leak into this one.
++        slot.prompt.lora.clear();
++
++        const std::string sidecar = filepath + ".lora";
++        std::ifstream ifs(sidecar);
++        if (!ifs) {
++            SLT_INF(slot, "LoRA sidecar '%s' not found - using legacy empty-LoRA fallback\n", sidecar.c_str());
++            return;
++        }
++
++        try {
++            std::stringstream sidecar_text;
++            sidecar_text << ifs.rdbuf();
++            json data = json::parse(sidecar_text.str());
++            if (data.at("version").get<int>() != 1 || !data.at("loras").is_array()) {
++                throw std::runtime_error("unsupported or invalid LoRA sidecar format");
++            }
++
++            std::vector<std::pair<std::string, float>> saved;
++            for (const auto & entry : data.at("loras")) {
++                saved.emplace_back(
++                    normalize_lora_path(entry.at("path").get<std::string>()),
++                    entry.at("scale").get<float>());
++            }
++            if (data.at("active").get<int>() != (int) saved.size()) {
++                throw std::runtime_error("active LoRA count does not match entry list");
++            }
++
++            std::vector<std::pair<std::string, float>> current;
++            for (const auto & lora : params_base.lora_adapters) {
++                if (lora.scale > 0.0f) {
++                    current.emplace_back(normalize_lora_path(lora.path), lora.scale);
++                }
++            }
++
++            if (saved.size() != current.size()) {
++                SLT_WRN(slot, "LoRA sidecar '%s' count mismatch: saved=%zu current=%zu - safe recompute fallback\n",
++                        sidecar.c_str(), saved.size(), current.size());
++                return;
++            }
++            for (size_t i = 0; i < saved.size(); ++i) {
++                if (saved[i].first != current[i].first) {
++                    SLT_WRN(slot, "LoRA sidecar '%s' path mismatch at index %zu - safe recompute fallback\n",
++                            sidecar.c_str(), i);
++                    return;
++                }
++                if (std::fabs(saved[i].second - current[i].second) >= 1e-6f) {
++                    SLT_WRN(slot, "LoRA sidecar '%s' scale mismatch at index %zu: saved=%.9g current=%.9g - safe recompute fallback\n",
++                            sidecar.c_str(), i, saved[i].second, current[i].second);
++                    return;
++                }
++            }
++
++            // Restore the full current vector (including zero-scale entries) so
++            // are_lora_equal() sees the same size, order, scales and pointers as
++            // the next request built from params_base.lora_adapters.
++            slot.prompt.lora = params_base.lora_adapters;
++            SLT_INF(slot, "restored %zu active LoRA entr%s from '%s'\n",
++                    saved.size(), saved.size() == 1 ? "y" : "ies", sidecar.c_str());
++        } catch (const std::exception & err) {
++            SLT_WRN(slot, "failed to parse LoRA sidecar '%s': %s - safe recompute fallback\n",
++                    sidecar.c_str(), err.what());
++        }
++    }
++
+     // returns false to decline the task, it is offered again after the decode is done
+     bool process_single_task(server_task && task, bool is_yielding) {
+         // while yielding, an encode / decode is running and only reading the server state is safe
+@@ -3321,6 +3476,11 @@ private:
+                         break;
+                     }
+ 
++                    if (!save_slot_lora(filepath, *slot)) {
++                        send_error(task, "Unable to save slot: LoRA sidecar write failed", ERROR_TYPE_SERVER);
++                        break;
++                    }
++
+                     const int64_t t_end = ggml_time_us();
+                     const double t_save_ms = (t_end - t_start) / 1000.0;
+ 
+@@ -3379,6 +3539,7 @@ private:
+                         }
+ 
+                         slot->prompt.clear();
++                        slot->prompt.lora.clear();
+                         slot->prompt.tokens = std::move(restored);
+                     } catch (const std::exception & err) {
+                         slot->prompt_clear();
+@@ -3389,6 +3550,7 @@ private:
+                     // nread is the end offset of the llama state payload within the file
+                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
++                    load_slot_lora(filepath, *slot);
+ 
+                     const int64_t t_end = ggml_time_us();
+                     const double t_restore_ms = (t_end - t_start) / 1000.0;
+@@ -3979,10 +4141,24 @@ private:
+         });
+ 
+         // generate the actual drafts (if any)
++        if (qwen4_gap_srv_on()) {
++            g_qwen4_gap_draft_src = 0;
++            g_qwen4_gap_draft_us = 0;
++        }
+         if (!drafting.empty()) {
++            const int64_t qgap_t_draft = qwen4_gap_srv_on() ? ggml_time_us() : 0;
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+             });
++            if (qwen4_gap_srv_on()) {
++                g_qwen4_gap_draft_us = ggml_time_us() - qgap_t_draft;
++                for (auto * s : drafting) {
++                    if (!s->spec_draft.empty()) {
++                        g_qwen4_gap_draft_src = common_speculative_hybrid_has_pending(spec.get(), s->id) ? 2 : 1;
++                        break;
++                    }
++                }
++            }
+         }
+ 
+         // make checkpoints if needed
+@@ -4742,16 +4918,50 @@ private:
+         for (int i = off; i < off + batch.view.size(); ++i) {
+             has_output |= batch.tokens[i].output;
+         }
++        const bool qgap = qwen4_gap_srv_on();
++        if (qgap) {
++            g_qwen4_gap_decode_start_us = ggml_time_us();
++        }
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
++        const int64_t t_probe_start = ggml_time_us();
+         queue_tasks.yield_to_queue([&]() {
++            const int64_t qgap_t_proc = qgap ? ggml_time_us() : 0;
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++            const int64_t qgap_t_sync = qgap ? ggml_time_us() : 0;
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+             }
++            if (qgap) {
++                const int64_t qgap_t_end = ggml_time_us();
++                g_qwen4_gap_process_us = qgap_t_sync - qgap_t_proc;
++                g_qwen4_gap_sync_us = qgap_t_end - qgap_t_sync;
++            }
+         });
++        const int64_t t_probe_end = ggml_time_us();
++        if (qgap) {
++            g_qwen4_gap_probe_us = t_probe_end - t_probe_start;
++            g_qwen4_gap_pending_valid = (ret == 0 && has_output && batch.view.size() <= 8);
++            if (g_qwen4_gap_pending_valid) {
++                g_qwen4_gap_pending = *qwen4_gap_profile_get();
++                g_qwen4_gap_pending.prev_batch = g_qwen4_gap_prev_batch;
++                g_qwen4_gap_pending.t_process_us = g_qwen4_gap_process_us;
++                g_qwen4_gap_pending.t_sync_us = g_qwen4_gap_sync_us;
++                g_qwen4_gap_pending.t_probe_us = g_qwen4_gap_probe_us;
++                g_qwen4_gap_pending.t_draft_us = g_qwen4_gap_draft_us;
++                g_qwen4_gap_pending.draft_src = g_qwen4_gap_draft_src;
++                g_qwen4_gap_pending.t_verify_sample_us = 0;
++                g_qwen4_gap_pending.t_rollback_us = 0;
++            }
++            g_qwen4_gap_prev_batch = (int) batch.view.size();
++        }
++
++        if (ret == 0 && has_output && batch.view.size() <= 8 && std::getenv("QWEN4_HYBRID_PROBE")) {
++            LOG_WRN("hybrid_suffix_probe: batch=%u us=%lld\n",
++                    (unsigned) batch.view.size(), (long long) (t_probe_end - t_probe_start));
++        }
+ 
+         if (ret != 0) {
+             {
+@@ -4852,6 +5062,12 @@ private:
+     }
+ 
+     void post_decode(int32_t n_batch_tokens, int32_t off) {
++        const bool qgap = qwen4_gap_srv_on();
++        if (qgap) {
++            g_qwen4_gap_verify_us = 0;
++            g_qwen4_gap_rollback_us = 0;
++            g_qwen4_gap_post_start_us = ggml_time_us();
++        }
+         // for checking if a given batch index is inside the current sub-batch
+         auto is_inside_view = [&](int32_t idx) {
+             return idx >= off && idx < off + n_batch_tokens;
+@@ -4997,6 +5213,7 @@ private:
+                 // drafters that fill no distribution fall back here
+                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+ 
++                const int64_t qgap_t_verify = qgap ? ggml_time_us() : 0;
+                 std::vector<llama_token> accepted;
+                 if (!synth_probs.empty()) {
+                     // synthetic acceptance replaces verification entirely, so it comes first
+@@ -5010,6 +5227,9 @@ private:
+                 } else {
+                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 }
++                if (qgap) {
++                    g_qwen4_gap_verify_us += ggml_time_us() - qgap_t_verify;
++                }
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
+@@ -5032,6 +5252,7 @@ private:
+                         slot.spec_draft = std::move(accepted);
+ 
+                         const auto & ckpt = slot.spec_ckpt;
++                        const int64_t qgap_t_rollback = qgap ? ggml_time_us() : 0;
+ 
+                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
+ 
+@@ -5046,6 +5267,18 @@ private:
+                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+ 
++                        if (qgap) {
++                            g_qwen4_gap_rollback_us += ggml_time_us() - qgap_t_rollback;
++                            if (g_qwen4_gap_pending_valid) {
++                                g_qwen4_gap_pending.t_verify_sample_us = g_qwen4_gap_verify_us;
++                                g_qwen4_gap_pending.t_rollback_us = g_qwen4_gap_rollback_us;
++                                const int64_t qgap_now = ggml_time_us();
++                                g_qwen4_gap_pending.t_post_decode_us = qgap_now - g_qwen4_gap_post_start_us;
++                                g_qwen4_gap_pending.t_step_total_us = qgap_now - g_qwen4_gap_decode_start_us;
++                                qwen4_gap_log_step();
++                            }
++                        }
++
+                         return;
+                     }
+                 }
+@@ -5088,7 +5321,11 @@ private:
+             slot.sampled = ids.back(); // last accepted token
+             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+ 
++            const int64_t qgap_t_rollback2 = qgap ? ggml_time_us() : 0;
+             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++            if (qgap) {
++                g_qwen4_gap_rollback_us += ggml_time_us() - qgap_t_rollback2;
++            }
+ 
+             for (size_t i = 0; i < ids.size(); ++i) {
+                 completion_token_output result;
+@@ -5117,6 +5354,15 @@ private:
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+         });
++
++        if (qgap && g_qwen4_gap_pending_valid) {
++            g_qwen4_gap_pending.t_verify_sample_us = g_qwen4_gap_verify_us;
++            g_qwen4_gap_pending.t_rollback_us = g_qwen4_gap_rollback_us;
++            const int64_t qgap_now = ggml_time_us();
++            g_qwen4_gap_pending.t_post_decode_us = qgap_now - g_qwen4_gap_post_start_us;
++            g_qwen4_gap_pending.t_step_total_us = qgap_now - g_qwen4_gap_decode_start_us;
++            qwen4_gap_log_step();
++        }
+     }
+ 
+     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
