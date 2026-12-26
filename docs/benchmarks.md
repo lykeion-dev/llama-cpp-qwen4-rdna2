@@ -12,9 +12,9 @@
 | マシン | Ryzen 7 7735HS（8 コア / 16 スレッド）、32 GB DDR5-4800（デュアルチャネル、理論帯域 76.8 GB/s） |
 | GPU | AMD Radeon 680M（RADV REMBRANDT、GFX1033 = RDNA2、12 CU）。内蔵 GPU（APU）なので専用 VRAM は BIOS 設定で 0.5 GiB のみ、残りは GTT としてシステム RAM から借りる（**GTT 26 GiB**） |
 | OS / ドライバ | EndeavourOS、Linux 7.3.9、Mesa 26.3.2（RADV）、Vulkan 1.4.363 |
-| モデル（標準ベンチ） | Qwen4-35B-A3B **UD-IQ3_S**（参考: UD-IQ4_XS）。`--ple`・LoRA・MTP は使わず、モデル内蔵 PLE を CPU に置く |
+| モデル（標準ベンチ） | Qwen4-35B-A3B **UD-IQ3_S**（参考: UD-IQ4_XS）。`--ple`・LoRA・MTP は使わず、モデル内蔵 PLE を CPU に置く。**フル精度 BF16（参考）**: `unsloth/Qwen4-35B-A3B-GGUF` の BF16 3 シャード（105.06 GiB）を CPU 実行（`-dev none -ngl 0`） |
 | モデル（E2E・参考） | Qwen4-35B-A3B UD-IQ3_S ＋ Engram Q8_0 ＋ multilingual-fix LoRA ＋ MTP（`--spec-draft-n-max 2`） |
-| 比較 | **未改造の上流 llama.cpp** vs **v1.5-rmkq4**（どちらも `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` で計測） |
+| 比較 | **未改造の上流 llama.cpp** vs **v1.5-rmkq4**（断りがない限りモデルは同じ UD-IQ3_S。どちらも `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` で計測） |
 | 共通フラグ | `-dev Vulkan0 -ngl 999 -ot per_layer_token_embd=CPU -lm mmap -lzm on -fa on -ctk q8_0 -ctv q8_0` |
 | v1.5 の env | `QWEN4_MOE_K_EXEC=10 QWEN4_MOE_K_NORM=10 QWEN4_MOE_MIN_LAYER=16 QWEN4_MOE_MAX_TOKENS=8`、`QWEN4_HYBRID_SUFFIX=1`、`QWEN4_VK_PREFILL_DRAIN_MODE=submit QWEN4_VK_PREFILL_DRAIN_MIN_BATCH=32`（本番 `.env` と同一） |
 
@@ -73,8 +73,12 @@ LoRA・外部 Engram・MTP は使いません（モデル内蔵 PLE を CPU に�
 | 未改造の上流 | UD-IQ3_S | 7.1631 | 0.04854 | 580 |
 | v1.5-rmkq4 | UD-IQ3_S | **7.1631** | 0.04854 | 580 |
 | v1.5-rmkq4（参考） | UD-IQ4_XS | 7.5517 | 0.05319 | 580 |
+| 未改造の上流（CPU 実行、参考） | **フル精度 BF16** | 7.5249 | 0.05302 | 580 |
 
 - 上流と v1.5 の値は小数第 4 位まで**同一**でした。PPL は prefill（評価バッチ）で計算されるため、これは評価時（prefill）の数学的な結果が変わっていないことの確認になります。decode 側の変更（MoE K10 / Hybrid Suffix など）は PPL では検証されません。
+- **フル精度 BF16** は別モデル（`unsloth/Qwen4-35B-A3B-GGUF` の BF16、105.06 GiB）で GTT 26 GiB に載らないため CPU 実行（`-dev none -ngl 0 -b 4096 -ub 4096`）。ツール・`wiki.test.raw`・`-c 512`・PPL の定義は同じで、所要 15,959.75 s（4 時間 26 分）、全 580 チャンクです。
+  **BF16 の PPL は UD-IQ3_S より高く（7.5249 vs 7.1631）、UD-IQ4_XS（7.5517）とほぼ同じ**でした。原因は未特定で、この差を量子化の優劣の根拠にはできません。フル精度 BF16 の速度比較は GPU 非搭載のため実施できません。
+  詳細は [フル精度 BF16 のレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md) を参照。
 - 注意: PPL はコンテキスト長・バッチ・実装・トークナイザに依存します。上流 vs v1.5 のような同一条件の比較には使えますが、
   **他モデル・他フレームワークの公開 PPL と数値を直接並べることは勧められません**。
 - 参考の UD-IQ4_XS は本計測では IQ3_S より高い値になりました（7.5517 vs 7.1631）。理由は特定していないため、量子化の一般的な優劣の主張には使いません。
@@ -153,6 +157,7 @@ llama.cpp の既定どおり、全 10,042 問からランダムに 400 問を選
 - **標準ベンチマーク（他モデルとも比べやすい）**:
   - prefill が大きく改善（`llama-bench` pp512 +42.6%、pp2048 +38.3%）。decode はほぼ同等（tg32 +0.8%、tg128 +0.9%）。
   - 品質は上流と同等（WikiText-2 PPL 7.1631 で同一、HellaSwag 82.00% → 82.25% で 1 問差）。
+  - フル精度 BF16 の参照値（CPU 実行）は WikiText-2 PPL 7.5249 ± 0.05302。UD-IQ3_S（7.1631）より高く UD-IQ4_XS（7.5517）とほぼ同じで、原因は未特定。フル精度は GPU に載らないため速度比較はできません。
 - **参考: 本番サーバーでの E2E（独自のお題）**:
   - 英語コーディング 3 問は正解数 2/3 → 3/3、生成速度も +5.2%。24K 長文処理後の生成速度はほぼ同等（+0.4%）。
   - 単発コーディング 1 問（−3.2%）、日本語の説明文（−6.0%）、24K トークンの prefill 時間（+2.6〜3.1%）はやや遅い。
@@ -195,6 +200,7 @@ llama.cpp の既定どおり、全 10,042 問からランダムに 400 問を選
 ## 8. レポート
 
 - 標準ベンチマーク（llama-bench / WikiText-2 / HellaSwag）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/standard-bench-20261226/REPORT.md
+- フル精度 BF16 の参照値（WikiText-2 PPL）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md
 - 未改造の上流 vs v1.5 の詳細レポート: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/final-bench-vanilla-v15/REPORT.md
 - v1.5 本番化（Task 33）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/task33-v15-final/REPORT.md
 - 一次資料（全 33 タスクの通史）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/docs/article-primary-source.md

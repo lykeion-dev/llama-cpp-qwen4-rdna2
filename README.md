@@ -7,6 +7,8 @@ Qwen4-35B-A3B（`qwen4exp`）を、32 GB RAM の小型 PC（Ryzen 7 7735HS + **R
 ## ひとことで（未改造の上流 llama.cpp との比較）
 
 同じモデル（Qwen4-35B-A3B UD-IQ3_S）・同じ実行設定・同じ 1 台で測った結果です。
+**「未改造の上流」は、特記ない限り未改造の上流 llama.cpp `bca9a749` を本番と同じ量子化 UD-IQ3_S で動かした値**です。
+フル精度 BF16 の参照値は下の注記に別掲しています（105.06 GiB で GPU に載らないため PPL のみ CPU 実行）。
 上の表は llama.cpp 標準ツールで測った**標準ベンチマーク**（他モデル・他環境とも比べやすい指標）、下の表は本番と同じフラグで
 `llama-server` を起動して HTTP 経由で測った**参考値（このプロジェクト固有の実用テスト）**です。
 
@@ -23,6 +25,9 @@ Qwen4-35B-A3B（`qwen4exp`）を、32 GB RAM の小型 PC（Ryzen 7 7735HS + **R
 
 - `llama-bench` は 5 回反復の平均 ± 標準偏差。WikiText-2 は全 580 チャンク。HellaSwag は llama.cpp 既定の 400 問ランダム部分集合。
 - 参考（UD-IQ4_XS）: pp512 169.8 → **242.3**（+42.7%）、pp2048 206.0 → **278.2**（+35.1%）、tg128 19.92 → 19.97（+0.2%）、PPL 7.5517 ± 0.0532。
+- 参考（**フル精度 BF16**、未改造の上流、CPU 実行）: WikiText-2 PPL **7.5249 ± 0.05302**（全 580 チャンク、105.06 GiB のため `-dev none -ngl 0`、所要 4 時間 26 分）。
+  UD-IQ3_S（7.1631）より高く、UD-IQ4_XS（7.5517）とほぼ同じでした。原因は未特定で量子化の優劣の根拠にはしません。速度比較は GPU 非搭載のため不可。
+  [フル精度 BF16 のレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md) を参照。
 - HellaSwag は llama.cpp 標準の `--hellaswag` が Qwen4 の PLE 非対応で動かないため、共通プレフィックスの共有だけをやめた
   スクラッチ版で計測（採点式 acc_norm は上流のまま）。詳細とパッチは `docs/benchmarks.md` と
   [標準ベンチマークのレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/standard-bench-20261226/REPORT.md) を参照。
