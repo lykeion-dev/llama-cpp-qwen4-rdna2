@@ -8,7 +8,7 @@ Qwen4-35B-A3B（`qwen4exp`）を、32 GB RAM の小型 PC（Ryzen 7 7735HS + **R
 
 同じモデル（Qwen4-35B-A3B UD-IQ3_S）・同じ実行設定・同じ 1 台で測った結果です。
 **「未改造の上流」は、特記ない限り未改造の上流 llama.cpp `bca9a749` を本番と同じ量子化 UD-IQ3_S で動かした値**です。
-フル精度 BF16 の参照値は下の注記に別掲しています（105.06 GiB で GPU に載らないため PPL のみ CPU 実行）。
+フル精度 BF16 の `llama-bench`（CPU 実行）と Qwen 公式の公称ベンチマークは下の注記と `docs/benchmarks.md` に別掲しています。
 上の表は llama.cpp 標準ツールで測った**標準ベンチマーク**（他モデル・他環境とも比べやすい指標）、下の表は本番と同じフラグで
 `llama-server` を起動して HTTP 経由で測った**参考値（このプロジェクト固有の実用テスト）**です。
 
@@ -20,14 +20,15 @@ Qwen4-35B-A3B（`qwen4exp`）を、32 GB RAM の小型 PC（Ryzen 7 7735HS + **R
 | 2048 トークンのプロンプト処理速度（`llama-bench` pp2048） | 198.8 トークン/秒 | **275.0 トークン/秒** | **+38.3%** |
 | 32 トークンの文章生成速度（`llama-bench` tg32） | 20.78 トークン/秒 | **20.93 トークン/秒** | **+0.8%** |
 | 128 トークンの文章生成速度（`llama-bench` tg128） | 20.97 トークン/秒 | **21.17 トークン/秒** | **+0.9%** |
-| WikiText-2 パープレキシティ（低いほど良い） | 7.1631 ± 0.0485 | 7.1631 ± 0.0485 | 差なし（同一値） |
 | HellaSwag acc_norm 400 問（高いほど良い） | 82.00% | **82.25%** | +0.25 pt（1 問分、実質同等） |
 
-- `llama-bench` は 5 回反復の平均 ± 標準偏差。WikiText-2 は全 580 チャンク。HellaSwag は llama.cpp 既定の 400 問ランダム部分集合。
-- 参考（UD-IQ4_XS）: pp512 169.8 → **242.3**（+42.7%）、pp2048 206.0 → **278.2**（+35.1%）、tg128 19.92 → 19.97（+0.2%）、PPL 7.5517 ± 0.0532。
-- 参考（**フル精度 BF16**、未改造の上流、CPU 実行）: WikiText-2 PPL **7.5249 ± 0.05302**（全 580 チャンク、105.06 GiB のため `-dev none -ngl 0`、所要 4 時間 26 分）。
-  UD-IQ3_S（7.1631）より高く、UD-IQ4_XS（7.5517）とほぼ同じでした。原因は未特定で量子化の優劣の根拠にはしません。速度比較は GPU 非搭載のため不可。
+- `llama-bench` は 5 回反復の平均 ± 標準偏差。HellaSwag は llama.cpp 既定の 400 問ランダム部分集合。
+- 参考（UD-IQ4_XS）: pp512 169.8 → **242.3**（+42.7%）、pp2048 206.0 → **278.2**（+35.1%）、tg128 19.92 → 19.97（+0.2%）。
+- 参考（**フル精度 BF16**、未改造の上流、CPU 実行）: `llama-bench` pp512 **7.11**、pp2048 **20.08** トークン/秒（各 1 回、`--no-warmup`、`-dev none -ngl 0`）。
+  BF16 は 105.06 GiB で GPU の GTT 26 GiB に載らないため CPU/NVMe 実行であり、UD-IQ3_S の GPU 値とは比較できません。tg は未計測。
   [フル精度 BF16 のレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md) を参照。
+- **Qwen 公式公称ベンチマーク**（当方未再計測の引用値）: GPQA 86.9、DeepSWE v1.1 61.8、Terminal Bench 4.1 21.2、NL2Repo 51.7 など 12 項目。
+  詳細な表と出典は `docs/benchmarks.md` を参照。Qwen 自身の評価環境での値で、当方の量子化・改造版とは直接比較できません。
 - HellaSwag は llama.cpp 標準の `--hellaswag` が Qwen4 の PLE 非対応で動かないため、共通プレフィックスの共有だけをやめた
   スクラッチ版で計測（採点式 acc_norm は上流のまま）。詳細とパッチは `docs/benchmarks.md` と
   [標準ベンチマークのレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/standard-bench-20261226/REPORT.md) を参照。

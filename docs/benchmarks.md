@@ -27,7 +27,6 @@ Mesa 26.3.2 RADV の不具合（`mul_mat_vecq.comp` が未マップの GPU 仮�
 - **トークン (token)**: モデルが文字列を分割した単位。英語なら単語の一部、日本語なら 1〜2 文字程度。**トークン/秒（tok/s）は大きいほど速い**。
 - **prefill（プロンプト処理）**: 入力された文章をモデルに読ませて内部状態を作る処理。長い入力ではここが時間の大半を占める。入力トークン数 ÷ 秒で測る。
 - **decode（生成）**: 出力を 1 トークンずつ（MTP があれば数トークンずつ）作る処理。出力トークン数 ÷ 秒で測る。
-- **パープレキシティ（perplexity, PPL）**: モデルが次のトークンをどれだけ正確に予測できるかを表す値。**低いほど良い**。テキストを 512 トークンの窓で読み、各窓の後半 256 トークン分の予測の悪さ（負の対数尤度）を平均して指数に戻したもの。
 - **HellaSwag / acc_norm**: 状況説明に続く 4 つの文から最も自然なものを選ぶ多肢選択テスト。**acc_norm** は各選択肢の「長さ正規化した平均対数尤度」が最大の選択肢を選んだときの正答率（%）。高いほど良い。
 - **MTP 採択率**（draft acceptance）: 投機で先読みした候補トークンのうち、検証で採用された割合（採用数 ÷ 先読み数）。
 - その他の用語（GTT、DP4A、LoRA、Engram/PLE、GiB など）は「[7. 用語集](#7-用語集)」を参照。
@@ -61,27 +60,46 @@ prefill の drain（`QWEN4_VK_PREFILL_DRAIN_MODE=submit`）を外したとき 16
 **tg128 の内訳**（2026-12-23 のアブレーション）: `rm_kq=4` の効果 +4.1%（20.78 → 21.64。drain なし・K10 なしの v1.5）を、
 MoE の K10 化（21.64 → 21.15、約 −2.3%）がほぼ打ち消し、本番フル env では 21.08（上流比 +1.4%）でした。今回は 20.97 → 21.17（+0.9%）を実測しています。
 
-## 4. 標準ベンチマーク 2: WikiText-2 パープレキシティ（`llama-perplexity`）
+## 4. 参考: フル精度 BF16 の `llama-bench`（CPU）と Qwen 公式公称ベンチマーク
 
-言語モデルがテキストの続きをどれだけ正確に予測できるかを測る標準指標で、**低いほど良い**値です。
-llama.cpp 同梱の `scripts/get-wikitext-2.sh` と同じ配布元（ggml-org/ci）の `wiki.test.raw`（1,290,590 B）を使い、
-512 トークンの窓で全 580 チャンクを評価しました（`-c 512 -b 2048 -ub 2048`、各窓の後半 256 トークン分を採点）。
-LoRA・外部 Engram・MTP は使いません（モデル内蔵 PLE を CPU に置く）。
+### 4-1. フル精度 BF16 の `llama-bench`（未改造の上流、CPU 実行）
 
-| 条件 | モデル | パープレキシティ（低いほど良い） | 誤差（±） | チャンク数 |
-|---|---|---:|---:|---:|
-| 未改造の上流 | UD-IQ3_S | 7.1631 | 0.04854 | 580 |
-| v1.5-rmkq4 | UD-IQ3_S | **7.1631** | 0.04854 | 580 |
-| v1.5-rmkq4（参考） | UD-IQ4_XS | 7.5517 | 0.05319 | 580 |
-| 未改造の上流（CPU 実行、参考） | **フル精度 BF16** | 7.5249 | 0.05302 | 580 |
+フル精度 BF16 モデル（`unsloth/Qwen4-35B-A3B-GGUF` の BF16 3 シャード、112,810,988,000 B = 105.06 GiB）は
+GPU の GTT 26 GiB に載らないため、CPU/NVMe 実行（`-dev none -ngl 0 -t 16 -b 2048 -ub 2048`）で `llama-bench` を 1 回ずつ計測しました。
 
-- 上流と v1.5 の値は小数第 4 位まで**同一**でした。PPL は prefill（評価バッチ）で計算されるため、これは評価時（prefill）の数学的な結果が変わっていないことの確認になります。decode 側の変更（MoE K10 / Hybrid Suffix など）は PPL では検証されません。
-- **フル精度 BF16** は別モデル（`unsloth/Qwen4-35B-A3B-GGUF` の BF16、105.06 GiB）で GTT 26 GiB に載らないため CPU 実行（`-dev none -ngl 0 -b 4096 -ub 4096`）。ツール・`wiki.test.raw`・`-c 512`・PPL の定義は同じで、所要 15,959.75 s（4 時間 26 分）、全 580 チャンクです。
-  **BF16 の PPL は UD-IQ3_S より高く（7.5249 vs 7.1631）、UD-IQ4_XS（7.5517）とほぼ同じ**でした。原因は未特定で、この差を量子化の優劣の根拠にはできません。フル精度 BF16 の速度比較は GPU 非搭載のため実施できません。
-  詳細は [フル精度 BF16 のレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md) を参照。
-- 注意: PPL はコンテキスト長・バッチ・実装・トークナイザに依存します。上流 vs v1.5 のような同一条件の比較には使えますが、
-  **他モデル・他フレームワークの公開 PPL と数値を直接並べることは勧められません**。
-- 参考の UD-IQ4_XS は本計測では IQ3_S より高い値になりました（7.5517 vs 7.1631）。理由は特定していないため、量子化の一般的な優劣の主張には使いません。
+| テスト | フル精度 BF16（CPU 実行、1 回・`--no-warmup`） | 参考: 未改造の上流 / UD-IQ3_S（GPU） |
+|---|---:|---:|
+| pp512 | 7.11 トークン/秒 | 164.4 トークン/秒 |
+| pp2048 | 20.08 トークン/秒 | 198.8 トークン/秒 |
+
+- 実行条件がまったく違う（CPU/NVMe vs GPU/GTT）ため、**BF16 の値は UD-IQ3_S の GPU 値と比較できません**。
+- `tg`（生成）は CPU では 1 トークンごとのモデル読み直しになり非現実的なため未計測です。
+- 生データ・コマンド・検証は [フル精度 BF16 のレポート](https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md) を参照。
+
+### 4-2. Qwen4-35B-A3B の公称ベンチマーク（Qwen 公式公表値、当方未再計測）
+
+Qwen 公式モデルカード（`Qwen/Qwen4-35B-A3B` の Benchmark Results チャート）に掲載された Qwen4-35B-A3B の公表値です。
+当方の llama.cpp / UD-IQ3_S 構成で測った値ではなく、Qwen 自身の評価環境・設定での結果であり、当方の量子化・改造版の数値とは直接比較できません。
+
+| ベンチマーク | 内容 | Qwen4-35B-A3B 公称値 |
+|---|---|---:|
+| DeepSWE v1.1 | ソフトウェアエンジニアリング | 61.8 |
+| Terminal Bench 4.1 | ターミナルエージェント | 21.2 |
+| FrontierCode-AA 2.0 | 高難度ソフトウェアエンジニアリング | 16.1 |
+| NL2Repo | リポジトリ開発 | 51.7 |
+| Work360 | 実務・専門業務（Qwen 社内ベンチ） | 42.9 |
+| APEX Agents v1.1 | エージェント業務 | 59.0 |
+| AA-Briefcase v1.1 (Elo) | 専門業務 | 1486 |
+| AutomationBench-AA | タスク自動化 | 57.9 |
+| HealthBench Professional | 医療・ヘルスケア推論 | 47.4 |
+| GPQA | 大学院レベルの推論 | 86.9 |
+| Chartography | チャート理解 | 27.8 |
+| VideoIndex | 映像理解 | 52.9 |
+
+- 出典: [Qwen/Qwen4-35B-A3B モデルカード](https://huggingface.co/Qwen/Qwen4-35B-A3B) の Benchmark Results（公式チャート）。数値は同チャートを転記した
+  [glm5.app の整理記事（2026-12-05 確認）](https://glm5.app/blog/qwen-4-35b-benchmarks) に基づきます。公式チャート画像そのものの再 OCR・原典照合は行っていないため、引用時は原典も確認してください。
+- Qwen の注記: Terminal Bench 4.1 / FrontierCode-AA 2.0 / AA-Briefcase v1.1 / AutomationBench-AA は Artificial Analysis のスコアを引用、
+  APEX Agents v1.1 は Mercor leaderboard のスコアを引用、Work360 は Qwen 社内ベンチマークです。
 
 ## 5. 標準ベンチマーク 3: HellaSwag（4 択の常識推論、400 問）
 
@@ -156,15 +174,16 @@ llama.cpp の既定どおり、全 10,042 問からランダムに 400 問を選
 
 - **標準ベンチマーク（他モデルとも比べやすい）**:
   - prefill が大きく改善（`llama-bench` pp512 +42.6%、pp2048 +38.3%）。decode はほぼ同等（tg32 +0.8%、tg128 +0.9%）。
-  - 品質は上流と同等（WikiText-2 PPL 7.1631 で同一、HellaSwag 82.00% → 82.25% で 1 問差）。
-  - フル精度 BF16 の参照値（CPU 実行）は WikiText-2 PPL 7.5249 ± 0.05302。UD-IQ3_S（7.1631）より高く UD-IQ4_XS（7.5517）とほぼ同じで、原因は未特定。フル精度は GPU に載らないため速度比較はできません。
+  - 品質は上流と同等（HellaSwag 82.00% → 82.25% で 1 問差）。
+  - フル精度 BF16 の参考値（CPU 実行）: `llama-bench` pp512 7.11、pp2048 20.08 トークン/秒（1 回、`--no-warmup`）。GPU に載らないため UD-IQ3_S の GPU 値とは比較不可、tg は未計測。
+  - Qwen 公式公称ベンチマーク（当方未再計測）: GPQA 86.9、DeepSWE v1.1 61.8、Terminal Bench 4.1 21.2 など 12 項目（§4-2）。
 - **参考: 本番サーバーでの E2E（独自のお題）**:
   - 英語コーディング 3 問は正解数 2/3 → 3/3、生成速度も +5.2%。24K 長文処理後の生成速度はほぼ同等（+0.4%）。
   - 単発コーディング 1 問（−3.2%）、日本語の説明文（−6.0%）、24K トークンの prefill 時間（+2.6〜3.1%）はやや遅い。
     MoE の K10 化と prefill drain の待ち合わせが、短い生成や長文 prefill では少しコストになります。
 - **注意**:
   - 1 台・1 回の実測です（`llama-bench` は 5 回の平均 ± 標準偏差）。ハードウェアやドライバが変われば絶対値は変わります。
-  - WikiText-2 の PPL はトークナイザや実装に依存するため、他モデル・他ツールの公開値と直接比べないでください。
+  - Qwen 公式の公称ベンチマークは Qwen 自身の評価環境・設定での値であり、当方の UD-IQ3_S / Radeon 680M 実行の数値ではありません（直接比較不可）。
   - HellaSwag は llama.cpp 既定の 400 問部分集合で、標準コマンドが Qwen4 の PLE 非対応で動かないため、
     バッチ共有だけをやめたスクラッチ版で計測しました（採点式は上流のまま）。
   - コーディング 3 問は 3 問だけの結果です。もっと大きな 12 問セット（LiveCodeBench Medium 6 問 + BigCodeBench-Hard 6 問）では
@@ -179,9 +198,8 @@ llama.cpp の既定どおり、全 10,042 問からランダムに 400 問を選
 | **tok/s（トークン/秒）** | 1 秒あたりに処理・生成できるトークン数。大きいほど速い |
 | **prefill** | 入力文をまとめて処理する工程。長文ほど時間がかかる |
 | **decode** | 出力を 1 トークンずつ生成する工程 |
-| **perplexity（PPL、パープレキシティ）** | 言語モデルの次のトークン予測の正確さを表す値。低いほど良い |
 | **HellaSwag / acc_norm** | 4 択の常識推論ベンチマークと、長さ正規化した平均対数尤度による正答率（%）。高いほど良い |
-| **llama-bench / llama-perplexity** | llama.cpp に付属する標準の速度計測ツール / パープレキシティ計測ツール |
+| **llama-bench / llama-perplexity** | llama.cpp に付属する標準の速度計測ツール / 評価ツール（HellaSwag 等） |
 | **MTP（Multi-Token Prediction）** | モデル内蔵の「先読みヘッド」で次のトークンの候補を出し、まとめて検証する投機的デコード。**MTP 採択率**は先読み候補のうち採用された割合 |
 | **投機的デコード** | 候補を先に作ってからまとめて検証し、当たった分だけ一気に出力を進める高速化手法 |
 | **Suffix（Hybrid SuffixDecoding）** | 生成中の履歴から直前と同じ並びを探し、その続きを候補にする投機的デコードの方式 |
@@ -199,8 +217,8 @@ llama.cpp の既定どおり、全 10,042 問からランダムに 400 問を選
 
 ## 8. レポート
 
-- 標準ベンチマーク（llama-bench / WikiText-2 / HellaSwag）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/standard-bench-20261226/REPORT.md
-- フル精度 BF16 の参照値（WikiText-2 PPL）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md
+- 標準ベンチマーク（llama-bench / HellaSwag）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/standard-bench-20261226/REPORT.md
+- フル精度 BF16 の `llama-bench`（CPU）と Qwen 公式公称ベンチマーク: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/fullprec-bench-20261226/REPORT.md
 - 未改造の上流 vs v1.5 の詳細レポート: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/final-bench-vanilla-v15/REPORT.md
 - v1.5 本番化（Task 33）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/reports/task33-v15-final/REPORT.md
 - 一次資料（全 33 タスクの通史）: https://github.com/lykeion-dev/qwen4-llamacpp-tuning/blob/main/docs/article-primary-source.md
